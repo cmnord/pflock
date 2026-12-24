@@ -76,27 +76,27 @@ unsafe impl RawRwLock for RawPFLock {
 
     fn lock_shared(&self) {
         // Increment the rin count and read the writer bits
-        let w = self.rin.fetch_add(RINC, Ordering::Relaxed) & WBITS;
+        let w = self.rin.fetch_add(RINC, Ordering::Acquire) & WBITS;
 
         // Spin (wait) if there is a writer present (w != 0), until either PRES
         // and/or PHID flips
-        while (w != 0) && (w == (self.rin.load(Ordering::Relaxed) & WBITS)) {
+        while (w != 0) && (w == (self.rin.load(Ordering::Acquire) & WBITS)) {
             spin_loop();
         }
     }
 
     unsafe fn unlock_shared(&self) {
         // Increment rout to mark the read-lock returned
-        self.rout.fetch_add(RINC, Ordering::Relaxed);
+        self.rout.fetch_add(RINC, Ordering::Release);
     }
 
     fn try_lock_shared(&self) -> bool {
-        let w = self.rin.fetch_add(RINC, Ordering::Relaxed) & WBITS;
+        let w = self.rin.fetch_add(RINC, Ordering::Acquire) & WBITS;
 
-        if w == 0 || w != (self.rin.load(Ordering::Relaxed) & WBITS) {
+        if w == 0 || w != (self.rin.load(Ordering::Acquire) & WBITS) {
             true
         } else {
-            self.rout.fetch_add(RINC, Ordering::Relaxed);
+            self.rout.fetch_add(RINC, Ordering::Release);
             false
         }
     }
@@ -104,45 +104,61 @@ unsafe impl RawRwLock for RawPFLock {
     fn lock_exclusive(&self) {
         // Wait until it is my turn to write-lock the resource
         let wticket = self.win.fetch_add(1, Ordering::Relaxed);
-        while wticket != self.wout.load(Ordering::Relaxed) {
+        while wticket != self.wout.load(Ordering::Acquire) {
             spin_loop();
         }
 
         // Set the write-bits of rin to indicate this writer is here
         let w = PRES | (wticket & PHID);
-        let rticket = self.rin.fetch_add(w, Ordering::Relaxed);
+        let rticket = self.rin.fetch_add(w, Ordering::AcqRel);
 
         // Wait until all current readers have finished (i.e. rout catches up)
-        while rticket != self.rout.load(Ordering::Relaxed) {
+        while rticket != self.rout.load(Ordering::Acquire) {
             spin_loop();
         }
     }
 
     unsafe fn unlock_exclusive(&self) {
         // Clear the least-significant byte of rin
-        self.rin.fetch_and(ZERO_MASK, Ordering::Relaxed);
+        self.rin.fetch_and(ZERO_MASK, Ordering::Release);
 
         // Increment wout to indicate this write has released the lock
         // Only one writer should ever be here
-        self.wout.fetch_add(1, Ordering::Relaxed);
+        self.wout.fetch_add(1, Ordering::Release);
     }
 
     fn try_lock_exclusive(&self) -> bool {
-        let wticket = self.win.fetch_add(1, Ordering::Relaxed);
-        if wticket != self.wout.load(Ordering::Relaxed) {
-            self.wout.fetch_add(1, Ordering::Relaxed);
+        let wticket = self.wout.load(Ordering::Acquire);
+        if self
+            .win
+            .compare_exchange(
+                wticket,
+                wticket.wrapping_add(1),
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
             return false;
         }
+
+        let rticket = self.rout.load(Ordering::Acquire);
         let w = PRES | (wticket & PHID);
-        let rticket = self.rin.fetch_add(w, Ordering::Relaxed);
-
-        if rticket != self.rout.load(Ordering::Relaxed) {
-            self.rin.fetch_and(ZERO_MASK, Ordering::Relaxed);
-            self.wout.fetch_add(1, Ordering::Relaxed);
-            return false;
+        if self
+            .rin
+            .compare_exchange(
+                rticket,
+                rticket.wrapping_add(w),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            true
+        } else {
+            self.wout.fetch_add(1, Ordering::Release);
+            false
         }
-
-        true
     }
 }
 

@@ -228,6 +228,31 @@ fn test_rwlock_try_write() {
 }
 
 #[test]
+fn test_rwlock_try_write_does_not_corrupt_waiting_writer() {
+    use std::time::Duration;
+
+    let lock = Arc::new(PFLock::new(0usize));
+    let (tx, rx) = channel();
+
+    let write_guard = lock.write();
+    let lock2 = Arc::clone(&lock);
+    let handle = thread::spawn(move || {
+        let mut guard = lock2.write();
+        *guard += 1;
+        tx.send(()).unwrap();
+    });
+
+    thread::sleep(Duration::from_millis(20));
+    assert!(lock.try_write().is_none());
+    drop(write_guard);
+
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("waiting writer should complete after contended try_write");
+    handle.join().unwrap();
+    assert_eq!(*lock.read(), 1);
+}
+
+#[test]
 fn test_into_inner() {
     let m = PFLock::new(NonCopy(10));
     assert_eq!(m.into_inner(), NonCopy(10));
